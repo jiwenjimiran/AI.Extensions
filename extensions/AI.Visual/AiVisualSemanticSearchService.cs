@@ -17,7 +17,11 @@ internal sealed class AiVisualSemanticSearchRequest<TFilter>
     public FindFilter? FindFilter { get; init; }
 
     public TFilter? ObjectFilter { get; init; }
+    public FilterExpression<TFilter>? FilterExpression { get; init; }
 }
+
+internal sealed class VisualEncoderUnavailableException()
+    : InvalidOperationException("Visual search needs a ready text encoder. Check the AI model server and try again.");
 
 internal sealed record AiVisualSimilarVideoDto(
     VideoDto Video,
@@ -96,13 +100,14 @@ internal sealed class AiVisualSemanticSearchService(
     private const int DefaultSimilarPerPage = 12;
     private const int MaxSimilarPerPage = 48;
     private const int MaxSimilarResults = 500;
-    // Upper bound on nearest-neighbour candidates pulled per KNN query. The embedding column has no ANN
-    // index, so an unbounded scan (int.MaxValue) sorts and materializes the entire table; a bounded
-    // top-N is dramatically cheaper while still leaving ample candidates for per-host grouping,
-    // diversification, and paging (>> MaxSimilarResults).
+    // Bound observations before grouping. Keep the pool stable across pages and sort orders.
     private const int MaxKnnCandidates = 2000;
-    private const int MaxFilteredIds = 100_000;
-    private const int FastTextEncodeTimeoutMilliseconds = 400;
+    private const int InitialVideoCandidates = 1000;
+    private const int TextEncodeTimeoutMilliseconds = 8000;
+    // These optional properties were added after the 1.9 SDK. Keep the same ZIP usable on a
+    // stock host: it returns complete embeddings and the membership check below remains in force.
+    private static readonly System.Reflection.PropertyInfo? RankOnly = typeof(EmbeddingSearchOptions).GetProperty("RankOnly");
+    private static readonly System.Reflection.PropertyInfo? AllowedHostIds = typeof(EmbeddingSearchOptions).GetProperty("AllowedHostIds");
     private const int LocalTextSeedLimit = 48;
     private const int LocalTextSeedScanLimit = 500;
     private const int MaxPartSimilarityQueries = 4;
@@ -128,7 +133,7 @@ internal sealed class AiVisualSemanticSearchService(
     public async Task<PaginatedResponse<VideoDto>> SearchVideosAsync(AiVisualSemanticSearchRequest<VideoFilter> request, CancellationToken ct = default)
     {
         var findFilter = NormalizeFindFilter(request.FindFilter);
-        var allowedIds = await ResolveAllowedVideoIdsAsync(request.ObjectFilter, ct);
+        var allowedIds = await ResolveAllowedVideoIdsAsync(request.ObjectFilter, request.FilterExpression, ct);
         var ranked = await SearchRankedMatchesAsync(findFilter.Q, EmbeddingHostType.Video, allowedIds, ct);
         var sorted = await SortVideoMatchesAsync(ranked, findFilter, ct);
         var pageMatches = Page(sorted, findFilter);
@@ -426,7 +431,8 @@ internal sealed class AiVisualSemanticSearchService(
                     Modality = query.Query.Modality,
                     IsSemantic = query.Query.IsSemantic,
                     SourceKey = VisualSourceKey,
-                    SectionIndex = 0,
+                    // A segment query rejects asset-only rows in MatchesTargetScope below.
+                    SectionIndex = query.TargetScope == TargetEmbeddingScope.Section ? null : 0,
                 },
                 ct);
 
@@ -796,34 +802,31 @@ internal sealed class AiVisualSemanticSearchService(
             return [];
         }
 
-        var queryVector = await EncodeQueryVectorAsync(query, hostType, allowedIds, ct);
-        if (queryVector is null)
+        var queryVector = await EncodeQueryVectorAsync(query, ct);
+        var options = new EmbeddingSearchOptions
         {
-            return [];
-        }
-
-        var matches = await _embeddingService.KnnAsync(
-            queryVector,
-            MaxKnnCandidates,
-            new EmbeddingSearchOptions
-            {
-                HostType = hostType,
-                Kind = VisualSemanticKind,
-                KindFamily = SemanticKindFamily,
-                Modality = EmbeddingModality.Visual,
-                IsSemantic = true,
-                SourceKey = VisualSourceKey,
-            },
-            ct);
+            HostType = hostType,
+            Kind = VisualSemanticKind,
+            KindFamily = SemanticKindFamily,
+            Modality = EmbeddingModality.Visual,
+            IsSemantic = true,
+            SourceKey = VisualSourceKey,
+        };
+        RankOnly?.SetValue(options, true);
+        if (allowedIds != null)
+            AllowedHostIds?.SetValue(options, allowedIds.ToArray());
+        // Stock hosts do an exhaustive scan, so avoid a second pass there. Start video searches
+        // at one full HNSW search window. Page number must not change the candidate pool.
+        var video = hostType == EmbeddingHostType.Video;
+        var limit = RankOnly == null ? MaxKnnCandidates : video ? InitialVideoCandidates : MaxVisualMatchResults;
+        var matches = await _embeddingService.KnnAsync(queryVector, limit, options, ct);
+        if (video && limit < MaxKnnCandidates && NeedsMoreSections(matches, limit))
+            matches = await _embeddingService.KnnAsync(queryVector, MaxKnnCandidates, options, ct);
 
         var ranked = matches.AsEnumerable();
         if (allowedIds is { Count: > 0 })
         {
             ranked = ranked.Where(match => allowedIds.Contains(match.Embedding.HostId));
-        }
-        else if (allowedIds is { Count: 0 })
-        {
-            return [];
         }
 
         var grouped = ranked
@@ -836,7 +839,17 @@ internal sealed class AiVisualSemanticSearchService(
         return ApplyVisualCandidateCutoff(grouped);
     }
 
-    private async Task<Vector?> EncodeQueryVectorAsync(string query, EmbeddingHostType targetHostType, IReadOnlySet<int>? allowedIds, CancellationToken ct)
+    internal static bool NeedsMoreSections(IReadOnlyList<EmbeddingSearchResult> matches, int limit)
+    {
+        if (matches.Count == 0 || matches.Count < limit) return false;
+        // One long video can occupy the entire first window. Grow the search if more candidates
+        // could still qualify under the distance cutoff or the minimum distinct-video rule.
+        return matches[^1].Distance <= matches[0].Distance + VisualMatchDistanceWindow
+            || matches.Select(static match => match.Embedding.HostId)
+                .Distinct().Take(MinimumVisualMatchResults).Count() < MinimumVisualMatchResults;
+    }
+
+    private async Task<Vector> EncodeQueryVectorAsync(string query, CancellationToken ct)
     {
         var fastVector = await TryEncodeWithRegisteredEncoderAsync(query, ct);
         if (fastVector is not null)
@@ -844,13 +857,8 @@ internal sealed class AiVisualSemanticSearchService(
             return fastVector;
         }
 
-        var localVector = _localTextEncoder.TryEncode(query);
-        if (localVector is not null)
-        {
-            return localVector;
-        }
-
-        return null;
+        ct.ThrowIfCancellationRequested();
+        return _localTextEncoder.TryEncode(query) ?? throw new VisualEncoderUnavailableException();
     }
 
     private async Task<Vector?> TryEncodeWithRegisteredEncoderAsync(string query, CancellationToken ct)
@@ -862,7 +870,7 @@ internal sealed class AiVisualSemanticSearchService(
         }
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromMilliseconds(FastTextEncodeTimeoutMilliseconds));
+        timeout.CancelAfter(TimeSpan.FromMilliseconds(TextEncodeTimeoutMilliseconds));
 
         try
         {
@@ -1171,15 +1179,15 @@ internal sealed class AiVisualSemanticSearchService(
         };
     }
 
-    private async Task<IReadOnlySet<int>?> ResolveAllowedVideoIdsAsync(VideoFilter? filter, CancellationToken ct)
+    private async Task<IReadOnlySet<int>?> ResolveAllowedVideoIdsAsync(VideoFilter? filter, FilterExpression<VideoFilter>? expression, CancellationToken ct)
     {
-        if (filter is null)
+        if (filter is null && expression is null)
         {
             return null;
         }
 
-        var (items, _) = await _videoRepository.FindAsync(filter, new FindFilter { Page = 1, PerPage = MaxFilteredIds }, ct);
-        return items.Select(static item => item.Id).ToHashSet();
+        var ids = await _videoRepository.FindIdsAsync(filter, new FindFilter { Sort = "id" }, int.MaxValue, ct, expression);
+        return ids.ToHashSet();
     }
 
     private async Task<IReadOnlySet<int>?> ResolveAllowedImageIdsAsync(ImageFilter? filter, CancellationToken ct)
@@ -1189,14 +1197,14 @@ internal sealed class AiVisualSemanticSearchService(
             return null;
         }
 
-        var (items, _) = await _imageRepository.FindAsync(filter, new FindFilter { Page = 1, PerPage = MaxFilteredIds }, ct);
-        return items.Select(static image => image.Id).ToHashSet();
+        return (await _imageRepository.FindIdsAsync(filter, new FindFilter { Sort = "id" }, ct)).ToHashSet();
     }
 
     private async Task<List<VideoDto>> BuildVideoResultsAsync(IReadOnlyList<EmbeddingSearchResult> ranked, CancellationToken ct)
     {
+        if (ranked.Count == 0) return [];
         var hostIds = ranked.Select(static match => match.Embedding.HostId).Distinct().ToList();
-        var (videos, _) = await _videoRepository.FindAsync(new VideoFilter { Ids = hostIds }, new FindFilter { Page = 1, PerPage = Math.Max(hostIds.Count, 1) }, ct);
+        var (videos, _) = await _videoRepository.FindAsync(new VideoFilter { Ids = hostIds }, new FindFilter { Page = 1, PerPage = hostIds.Count, SkipCount = true }, ct);
         var videoMap = videos.ToDictionary(static v => v.Id);
 
         var results = new List<VideoDto>(ranked.Count);
@@ -1213,6 +1221,7 @@ internal sealed class AiVisualSemanticSearchService(
 
     private async Task<List<ImageDto>> BuildImageResultsAsync(IReadOnlyList<EmbeddingSearchResult> ranked, CancellationToken ct)
     {
+        if (ranked.Count == 0) return [];
         var hostIds = ranked.Select(static match => match.Embedding.HostId).Distinct().ToList();
         var (images, _) = await _imageRepository.FindAsync(new ImageFilter { Ids = hostIds }, new FindFilter { Page = 1, PerPage = Math.Max(hostIds.Count, 1) }, ct);
         var imageMap = images.ToDictionary(static i => i.Id);

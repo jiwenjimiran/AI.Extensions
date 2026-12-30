@@ -23,6 +23,19 @@ namespace AI.Extensions.Tests;
 public sealed class AiVisualSemanticSearchServiceTests
 {
     [Fact]
+    public void CandidateWindow_GrowsForCloseMatchesAndRepeatedSectionsOnly()
+    {
+        var rows = Enumerable.Range(0, 10).Select(i => new EmbeddingSearchResult(
+            CreateVisualEmbedding(EmbeddingHostType.Video, i + 1, [1, 0], 1), .20f + .002f * i)).ToArray();
+        Assert.True(AiVisualSemanticSearchService.NeedsMoreSections(rows, 10));
+        Assert.False(AiVisualSemanticSearchService.NeedsMoreSections(rows, 11));
+        rows[^1] = rows[^1] with { Distance = .25f };
+        Assert.False(AiVisualSemanticSearchService.NeedsMoreSections(rows, 10));
+        foreach (var row in rows) row.Embedding.HostId = 1;
+        Assert.True(AiVisualSemanticSearchService.NeedsMoreSections(rows, 10));
+    }
+
+    [Fact]
     public async Task SearchAsync_ReturnsDistinctVideoMatchesOrderedByVisualDistance()
     {
         await using var provider = CreateProvider();
@@ -240,7 +253,7 @@ public sealed class AiVisualSemanticSearchServiceTests
     }
 
     [Fact]
-    public async Task SearchAsync_ReturnsEmptyWhenTextEncoderTimesOutAndLocalEncoderUnavailable()
+    public async Task SearchAsync_ReportsUnavailableWhenTextEncoderTimesOutAndLocalEncoderUnavailable()
     {
         await using var provider = CreateProvider(new SlowTextEncoder());
         await using (var scope = provider.CreateAsyncScope())
@@ -262,17 +275,14 @@ public sealed class AiVisualSemanticSearchServiceTests
         await using var searchScope = provider.CreateAsyncScope();
         var service = searchScope.ServiceProvider.GetRequiredService<AiVisualSemanticSearchService>();
 
-        var response = await service.SearchImagesAsync(new AiVisualSemanticSearchRequest<ImageFilter>
+        await Assert.ThrowsAsync<VisualEncoderUnavailableException>(() => service.SearchImagesAsync(new AiVisualSemanticSearchRequest<ImageFilter>
         {
             FindFilter = new FindFilter { Q = "window", Page = 1, PerPage = 10 },
-        });
-
-        Assert.Empty(response.Items);
-        Assert.Equal(0, response.TotalCount);
+        }));
     }
 
     [Fact]
-    public async Task SearchAsync_ReturnsEmptyWhenTextEncoderFailsAndNoLocalSeedsExist()
+    public async Task SearchAsync_ReportsUnavailableWhenTextEncoderFailsAndNoLocalEncoderExists()
     {
         await using var provider = CreateProvider(new ThrowingTextEncoder());
         await using (var scope = provider.CreateAsyncScope())
@@ -289,13 +299,33 @@ public sealed class AiVisualSemanticSearchServiceTests
         await using var searchScope = provider.CreateAsyncScope();
         var service = searchScope.ServiceProvider.GetRequiredService<AiVisualSemanticSearchService>();
 
-        var response = await service.SearchImagesAsync(new AiVisualSemanticSearchRequest<ImageFilter>
+        await Assert.ThrowsAsync<VisualEncoderUnavailableException>(() => service.SearchImagesAsync(new AiVisualSemanticSearchRequest<ImageFilter>
         {
             FindFilter = new FindFilter { Q = "missing", Page = 1, PerPage = 10 },
-        });
+        }));
+    }
 
-        Assert.Empty(response.Items);
-        Assert.Equal(0, response.TotalCount);
+    [Fact]
+    public async Task SearchVideos_FiltersBeforeTakingNearestSections()
+    {
+        await using var provider = CreateProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        var excluded = new Video { Title = "Excluded" };
+        var wanted = new Video { Title = "Allowed" };
+        db.Videos.AddRange(excluded, wanted);
+        await db.SaveChangesAsync();
+        db.Embeddings.AddRange(Enumerable.Range(1, 2001)
+            .Select(section => CreateVisualEmbedding(EmbeddingHostType.Video, excluded.Id, [1, 0], section)));
+        db.Embeddings.Add(CreateVisualEmbedding(EmbeddingHostType.Video, wanted.Id, [.9f, .1f], 7));
+        await db.SaveChangesAsync();
+        var service = scope.ServiceProvider.GetRequiredService<AiVisualSemanticSearchService>();
+        var response = await service.SearchVideosAsync(new AiVisualSemanticSearchRequest<VideoFilter>
+        {
+            FindFilter = new FindFilter { Q = "blue room", Page = 1, PerPage = 250 },
+            ObjectFilter = new VideoFilter { Ids = [wanted.Id] }
+        });
+        Assert.Equal(wanted.Id, Assert.Single(response.Items).Id);
     }
 
     [Fact]
