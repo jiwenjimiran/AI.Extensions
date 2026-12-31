@@ -1,7 +1,7 @@
 {
   "id": "cove.community.ai.visual",
   "name": "AI Visual",
-  "version": "0.8.1-semantic.2",
+  "version": "0.8.1-semantic.3",
   "description": "AI Visual by skier233, adapted by jiwenjimiran for section-aware visual search, lightweight ranking and encoder readiness errors.",
   "author": "skier233",
   "url": "https://github.com/jiwenjimiran/AI.Extensions",
@@ -67,7 +67,7 @@
       ]
     }
   ],
-  "minCoveVersion": "1.9.0-custom.3",
+  "minCoveVersion": "1.9.0-custom.4",
   "entryDll": "AI.Visual.dll",
   "sharedAssemblies": [
     "AI.Extensions.Abstractions"
