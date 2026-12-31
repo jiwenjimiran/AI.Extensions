@@ -102,7 +102,6 @@ internal sealed class AiVisualSemanticSearchService(
     private const int MaxSimilarResults = 500;
     // Bound observations before grouping. Keep the pool stable across pages and sort orders.
     private const int MaxKnnCandidates = 2000;
-    private const int InitialVideoCandidates = 1000;
     private const int TextEncodeTimeoutMilliseconds = 8000;
     // These optional properties were added after the 1.9 SDK. Keep the same ZIP usable on a
     // stock host: it returns complete embeddings and the membership check below remains in force.
@@ -815,14 +814,9 @@ internal sealed class AiVisualSemanticSearchService(
         RankOnly?.SetValue(options, true);
         if (allowedIds != null)
             AllowedHostIds?.SetValue(options, allowedIds.ToArray());
-        // Stock hosts do an exhaustive scan, so avoid a second pass there. Start video searches
-        // at one full HNSW search window. Page number must not change the candidate pool.
-        var video = hostType == EmbeddingHostType.Video;
-        var limit = RankOnly == null ? MaxKnnCandidates : video ? InitialVideoCandidates : MaxVisualMatchResults;
-        var matches = await _embeddingService.KnnAsync(queryVector, limit, options, ct);
-        if (video && limit < MaxKnnCandidates && NeedsMoreSections(matches, limit))
-            matches = await _embeddingService.KnnAsync(queryVector, MaxKnnCandidates, options, ct);
-
+        // Retain the original observation budget for every page. A single long video may
+        // occupy most of the nearest sections before grouping by video.
+        var matches = await _embeddingService.KnnAsync(queryVector, MaxKnnCandidates, options, ct);
         var ranked = matches.AsEnumerable();
         if (allowedIds is { Count: > 0 })
         {
@@ -837,16 +831,6 @@ internal sealed class AiVisualSemanticSearchService(
             .ToArray();
 
         return ApplyVisualCandidateCutoff(grouped);
-    }
-
-    internal static bool NeedsMoreSections(IReadOnlyList<EmbeddingSearchResult> matches, int limit)
-    {
-        if (matches.Count == 0 || matches.Count < limit) return false;
-        // One long video can occupy the entire first window. Grow the search if more candidates
-        // could still qualify under the distance cutoff or the minimum distinct-video rule.
-        return matches[^1].Distance <= matches[0].Distance + VisualMatchDistanceWindow
-            || matches.Select(static match => match.Embedding.HostId)
-                .Distinct().Take(MinimumVisualMatchResults).Count() < MinimumVisualMatchResults;
     }
 
     private async Task<Vector> EncodeQueryVectorAsync(string query, CancellationToken ct)

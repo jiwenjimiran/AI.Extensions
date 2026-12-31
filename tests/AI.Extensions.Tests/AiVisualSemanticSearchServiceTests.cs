@@ -23,16 +23,25 @@ namespace AI.Extensions.Tests;
 public sealed class AiVisualSemanticSearchServiceTests
 {
     [Fact]
-    public void CandidateWindow_GrowsForCloseMatchesAndRepeatedSectionsOnly()
+    public async Task SearchVideos_KeepsMatchesBehindAThousandSectionsOfOneVideo()
     {
-        var rows = Enumerable.Range(0, 10).Select(i => new EmbeddingSearchResult(
-            CreateVisualEmbedding(EmbeddingHostType.Video, i + 1, [1, 0], 1), .20f + .002f * i)).ToArray();
-        Assert.True(AiVisualSemanticSearchService.NeedsMoreSections(rows, 10));
-        Assert.False(AiVisualSemanticSearchService.NeedsMoreSections(rows, 11));
-        rows[^1] = rows[^1] with { Distance = .25f };
-        Assert.False(AiVisualSemanticSearchService.NeedsMoreSections(rows, 10));
-        foreach (var row in rows) row.Embedding.HostId = 1;
-        Assert.True(AiVisualSemanticSearchService.NeedsMoreSections(rows, 10));
+        await using var provider = CreateProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        var first = new Video { Title = "Many sections" };
+        var second = new Video { Title = "One section" };
+        db.Videos.AddRange(first, second);
+        await db.SaveChangesAsync();
+        db.Embeddings.AddRange(Enumerable.Range(1, 1500)
+            .Select(i => CreateVisualEmbedding(EmbeddingHostType.Video, first.Id, [1, 0], i)));
+        db.Embeddings.Add(CreateVisualEmbedding(EmbeddingHostType.Video, second.Id, [.99f, .01f], 1));
+        await db.SaveChangesAsync();
+        var service = scope.ServiceProvider.GetRequiredService<AiVisualSemanticSearchService>();
+        var results = await service.SearchVideosAsync(new AiVisualSemanticSearchRequest<VideoFilter>
+        {
+            FindFilter = new FindFilter { Q = "blue room", Page = 1, PerPage = 250 },
+        });
+        Assert.Equal(new[] { first.Id, second.Id }, results.Items.Select(x => x.Id));
     }
 
     [Fact]
